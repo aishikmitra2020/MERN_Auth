@@ -8,6 +8,7 @@ import crypto, { verify } from 'crypto'
 import sendMail from "../config/sendMail.js";
 import { getOtpHtml, getVerifyEmailHtml } from '../config/html.js'
 import { generateAccessToken, generateToken, revokeRefreshToken, verifyRefreshToken } from "../config/generateToken.js";
+import { generateCSRFToken } from "../config/csrfMiddleware.js";
 
 export const registerUser = TryCatch(async(req, res) => {
     const sanitizedBody = sanitize(req.body);
@@ -198,10 +199,12 @@ export const loginUser = TryCatch(async (req, res) => {
 
 export const verifyOtp = TryCatch(async (req, res) => {
     const { email, otp } = req.body;
-    
-    if (!email || !otp) {
+
+    const submittedOtp = String(otp ?? "").trim();
+
+    if (!email || !/^\d{6}$/.test(submittedOtp)) {
         return res.status(400).json({
-            message: "Please provide all details",
+            message: "Please provide a valid 6-digit OTP",
         });
     }
 
@@ -215,9 +218,11 @@ export const verifyOtp = TryCatch(async (req, res) => {
         });
     }
 
-    const storedOtp = JSON.parse(storedOtpString);
+    const storedOtp = storedOtpString.startsWith('"')
+        ? JSON.parse(storedOtpString)
+        : storedOtpString;
 
-    if (storedOtp !== otp) {
+    if (String(storedOtp).trim() !== submittedOtp) {
         return res.status(400).json({
             message: "Invalid Otp",
         });
@@ -231,14 +236,34 @@ export const verifyOtp = TryCatch(async (req, res) => {
 
     res.status(200).json({
         message: `Welcome ${user.name}`,
-        user
+        user,
+        sessionInfo: {
+            sessionId: tokenData.sessionId,
+            loginTime: new Date().toISOString(),
+            csrfToken: tokenData.csrfToken,
+        }
     });
 })
 
 export const myProfile = TryCatch(async (req, res) => {
     const user = req.user;
 
-    res.json(user);
+    const sessionId = req.sessionId;
+    
+    const sessionData = await redisClient.get(`session:${sessionId}`);
+
+    let sessionInfo = null;
+
+    if(sessionData) {
+        const parsedSession = JSON.parse(sessionData);
+        sessionInfo = {
+            sessionId,
+            loginTime: parsedSession.createdAt,
+            lastActivity: parsedSession.lastActivity,
+        }
+    }
+
+    res.json({ user, sessionInfo });
 })
 
 export const refreshToken = TryCatch(async (req, res) => {
@@ -253,12 +278,16 @@ export const refreshToken = TryCatch(async (req, res) => {
     const decode = await verifyRefreshToken(refreshToken);
 
     if (!decode) {
+        res.clearCookie("refreshToken");
+        res.clearCookie("accessToken");
+        res.clearCookie("csrfToken");
+
         return res.status(401).json({
-            message: "Invalid refresh token",
+            message: "Sesson Expired. Please Login",
         });
     }
 
-    generateAccessToken(decode.id, res);
+    generateAccessToken(decode.id, decode.sessionId, res);
 
     res.status(200).json({
         message: "Token refreshed",
@@ -272,10 +301,28 @@ export const logoutUser = TryCatch(async (req, res) => {
 
     res.clearCookie("refreshToken");
     res.clearCookie("accessToken");
+    res.clearCookie("csrfToken");
 
     await redisClient.del(`user:${userId}`);
 
     res.json({
         message: "Logged out successfully",
     });
+})
+
+export const refreshCSRF = TryCatch(async(req, res) => {
+    const userId = req.user._id;
+
+    const newCSRFToken = await generateCSRFToken(userId, res);
+
+    res.json({
+        message: "CSRF token refreshed successfully",
+        csrfToken: newCSRFToken,
+    });
+})
+
+export const adminController = TryCatch(async (req, res) => {
+    res.json({
+        message: "Hello admin",
+    })
 })
